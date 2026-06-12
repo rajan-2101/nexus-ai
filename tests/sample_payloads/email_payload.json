@@ -1,0 +1,22 @@
+{
+  "notificationType": "Received",
+  "mail": {
+    "timestamp": "2026-06-12T10:30:00.000Z",
+    "source": "customer@example.com",
+    "messageId": "o9e97f0v8-1234-5678-abcd-ef0123456789",
+    "destination": [
+      "support@nexus-ai.com"
+    ],
+    "commonHeaders": {
+      "subject": "Urgent support query: login broken",
+      "from": [
+        "customer@example.com"
+      ],
+      "to": [
+        "support@nexus-ai.com"
+      ]
+    }
+  },
+  "sender": "customer@example.com",
+  "bodyText": "Hi support team, I cannot log into my portal account. It says access denied. Please help ASAP!"
+}

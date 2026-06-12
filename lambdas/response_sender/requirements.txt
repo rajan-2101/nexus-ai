@@ -1,0 +1,4 @@
+# lambdas/response_sender/requirements.txt
+# Using urllib for lightweight REST requests to Twilio
+# boto3 is built-in
+boto3>=1.34.0

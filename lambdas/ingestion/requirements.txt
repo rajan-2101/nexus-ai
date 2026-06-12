@@ -1,0 +1,3 @@
+urllib3
+# boto3 is provided by the AWS Lambda runtime, but listed here for local running references
+boto3>=1.34.0

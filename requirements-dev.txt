@@ -1,0 +1,13 @@
+# nexus-ai developer dependencies
+# Run: pip install -r requirements-dev.txt
+
+# Testing framework
+pytest>=8.0.0
+pytest-mock>=3.12.0
+
+# SDK and API libraries
+boto3>=1.34.0
+requests>=2.31.0
+
+# Local environment configuration helper
+python-dotenv>=1.0.1

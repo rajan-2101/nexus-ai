@@ -1,0 +1,504 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  nexus-ai: Serverless Customer Intelligence Platform.
+  Deploys ingestion API, real-time Kinesis stream processor,
+  Bedrock & Comprehend sentiment analysis, S3 data lake, and Glue ETL catalog.
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment.
+  
+  AlertEmail:
+    Type: String
+    Default: rajanverma192021@gmail.com
+    Description: Email address to receive urgent customer sentiment alerts.
+
+Globals:
+  Function:
+    Timeout: 30
+    MemorySize: 256
+    Runtime: python3.13
+    Environment:
+      Variables:
+        ENV: !Ref Environment
+        LOG_LEVEL: INFO
+
+Resources:
+  # =========================================================================
+  # 1. NETWORKING & INGESTION API
+  # =========================================================================
+  
+  NexusAIApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: !Ref Environment
+      Cors: "'*'"
+
+  # =========================================================================
+  # 2. STREAMING STORAGE (KINESIS)
+  # =========================================================================
+  
+  NexusAIKinesisStream:
+    Type: AWS::Kinesis::Stream
+    Properties:
+      Name: !Sub nexus-ai-kinesis-stream-${Environment}
+      ShardCount: 2
+      RetentionPeriodHours: 24
+
+  # =========================================================================
+  # 3. CORE DATABASE & STORAGE
+  # =========================================================================
+  
+  # Unified S3 Bucket for the Data Lake
+  NexusAIDataLakeBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub nexus-ai-data-lake-${AWS::AccountId}-${Environment}
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: ArchiveRawBronzeData
+            Status: Enabled
+            Prefix: bronze/
+            Transitions:
+              - TransitionInDays: 90
+                StorageClass: GLACIER
+          - Id: CleanUpTempArtifacts
+            Status: Enabled
+            Prefix: temp/
+            ExpirationInDays: 14
+
+  # DynamoDB Table for Session Conversation History
+  NexusAIConversationsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub nexus-ai-conversations-${Environment}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: customer_id
+          AttributeType: S
+        - AttributeName: timestamp_message_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: customer_id
+          KeyType: HASH
+        - AttributeName: timestamp_message_id
+          KeyType: RANGE
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  # =========================================================================
+  # 4. ALERTS & COMMUNICATIONS (SNS)
+  # =========================================================================
+  
+  NexusAIAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub nexus-ai-alerts-${Environment}
+
+  NexusAIAlertsSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref NexusAIAlertsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # =========================================================================
+  # 5. LAMBDA FUNCTIONS & EXECUTION ROLES
+  # =========================================================================
+  
+  # Lambda 1: Ingestion Handler
+  NexusAIIngestionFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub nexus-ai-ingestion-${Environment}
+      CodeUri: ../lambdas/ingestion/
+      Handler: handler.lambda_handler
+      Role: !GetAtt NexusAIIngestionRole.Arn
+      Environment:
+        Variables:
+          KINESIS_STREAM_NAME: !Ref NexusAIKinesisStream
+          TWILIO_AUTH_TOKEN: 'placeholder_or_configured_secret'
+      Events:
+        IngestAPI:
+          Type: Api
+          Properties:
+            Path: /ingest
+            Method: post
+            RestApiId: !Ref NexusAIApi
+
+  NexusAIIngestionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: IngestionExecutionPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: arn:aws:logs:*:*:*
+              - Effect: Allow
+                Action:
+                  - kinesis:PutRecord
+                  - kinesis:PutRecords
+                Resource: !GetAtt NexusAIKinesisStream.Arn
+
+  # Lambda 2: Stream Processor Handler
+  NexusAIStreamProcessorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub nexus-ai-stream-processor-${Environment}
+      CodeUri: ../lambdas/stream_processor/
+      Handler: handler.lambda_handler
+      Timeout: 60
+      MemorySize: 512
+      Role: !GetAtt NexusAIStreamProcessorRole.Arn
+      Environment:
+        Variables:
+          S3_BUCKET_NAME: !Ref NexusAIDataLakeBucket
+          DYNAMO_TABLE_NAME: !Ref NexusAIConversationsTable
+          SNS_TOPIC_ARN: !Ref NexusAIAlertsTopic
+          BEDROCK_MODEL_ID: 'amazon.nova-lite-v1:0'
+      Events:
+        KinesisStream:
+          Type: Kinesis
+          Properties:
+            Stream: !GetAtt NexusAIKinesisStream.Arn
+            StartingPosition: LATEST
+            BatchSize: 10
+            Enabled: true
+
+  NexusAIStreamProcessorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StreamProcessorExecutionPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: arn:aws:logs:*:*:*
+              - Effect: Allow
+                Action:
+                  - kinesis:GetRecords
+                  - kinesis:GetShardIterator
+                  - kinesis:DescribeStream
+                  - kinesis:ListStreams
+                Resource: !GetAtt NexusAIKinesisStream.Arn
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:Converse
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - comprehend:DetectDominantLanguage
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:GetItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:Query
+                Resource: !GetAtt NexusAIConversationsTable.Arn
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref NexusAIAlertsTopic
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                Resource: !Sub arn:aws:s3:::nexus-ai-data-lake-${AWS::AccountId}-${Environment}/*
+
+  # Lambda 3: Response Sender Handler
+  NexusAIResponseSenderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub nexus-ai-response-sender-${Environment}
+      CodeUri: ../lambdas/response_sender/
+      Handler: handler.lambda_handler
+      Role: !GetAtt NexusAIResponseSenderRole.Arn
+      Environment:
+        Variables:
+          TWILIO_AUTH_TOKEN: 'placeholder_or_configured_secret'
+
+  NexusAIResponseSenderRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ResponseSenderExecutionPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: arn:aws:logs:*:*:*
+
+  # =========================================================================
+  # 6. ANALYTICS & ETL (GLUE & ATHENA)
+  # =========================================================================
+  
+  NexusAIGlueDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: !Sub nexus_ai_catalog_${Environment}
+        Description: Glue Catalog database storing schemas for enriched customer data.
+
+  NexusAIGlueBronzeCrawler:
+    Type: AWS::Glue::Crawler
+    Properties:
+      Name: !Sub nexus-ai-bronze-crawler-${Environment}
+      Role: !GetAtt NexusAIGlueServiceRole.Arn
+      DatabaseName: !Ref NexusAIGlueDatabase
+      Targets:
+        S3Targets:
+          - Path: !Sub s3://nexus-ai-data-lake-${AWS::AccountId}-${Environment}/bronze/raw_messages/
+      TablePrefix: bronze_
+      SchemaChangePolicy:
+        UpdateBehavior: UPDATE_IN_DATABASE
+        DeleteBehavior: DEPRECATE_IN_DATABASE
+
+  NexusAIGlueSilverCrawler:
+    Type: AWS::Glue::Crawler
+    Properties:
+      Name: !Sub nexus-ai-silver-crawler-${Environment}
+      Role: !GetAtt NexusAIGlueServiceRole.Arn
+      DatabaseName: !Ref NexusAIGlueDatabase
+      Targets:
+        S3Targets:
+          - Path: !Sub s3://nexus-ai-data-lake-${AWS::AccountId}-${Environment}/silver/enriched_messages/
+      TablePrefix: silver_
+      SchemaChangePolicy:
+        UpdateBehavior: UPDATE_IN_DATABASE
+        DeleteBehavior: DEPRECATE_IN_DATABASE
+
+  NexusAIGlueGoldCrawler:
+    Type: AWS::Glue::Crawler
+    Properties:
+      Name: !Sub nexus-ai-gold-crawler-${Environment}
+      Role: !GetAtt NexusAIGlueServiceRole.Arn
+      DatabaseName: !Ref NexusAIGlueDatabase
+      Targets:
+        S3Targets:
+          - Path: !Sub s3://nexus-ai-data-lake-${AWS::AccountId}-${Environment}/gold/
+      TablePrefix: gold_
+      SchemaChangePolicy:
+        UpdateBehavior: UPDATE_IN_DATABASE
+        DeleteBehavior: DEPRECATE_IN_DATABASE
+
+  # Glue Execution Role
+  NexusAIGlueServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: glue.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSGlueServiceRole
+      Policies:
+        - PolicyName: GlueS3Policy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub arn:aws:s3:::nexus-ai-data-lake-${AWS::AccountId}-${Environment}
+                  - !Sub arn:aws:s3:::nexus-ai-data-lake-${AWS::AccountId}-${Environment}/*
+
+  # AWS Glue Job: Bronze to Silver
+  NexusAIGlueBronzeToSilverJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: !Sub nexus-ai-bronze-to-silver-${Environment}
+      Role: !GetAtt NexusAIGlueServiceRole.Arn
+      Command:
+        Name: glueetl
+        ScriptLocation: !Sub s3://nexus-ai-data-lake-${AWS::AccountId}-${Environment}/scripts/bronze_to_silver.py
+        PythonVersion: '3'
+      DefaultArguments:
+        '--job-bookmark-option': 'job-bookmark-enable'
+        '--s3_bucket': !Ref NexusAIDataLakeBucket
+      MaxCapacity: 2.0
+      GlueVersion: '4.0'
+
+  # AWS Glue Job: Silver to Gold
+  NexusAIGlueSilverToGoldJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: !Sub nexus-ai-silver-to-gold-${Environment}
+      Role: !GetAtt NexusAIGlueServiceRole.Arn
+      Command:
+        Name: glueetl
+        ScriptLocation: !Sub s3://nexus-ai-data-lake-${AWS::AccountId}-${Environment}/scripts/silver_to_gold.py
+        PythonVersion: '3'
+      DefaultArguments:
+        '--job-bookmark-option': 'job-bookmark-enable'
+        '--s3_bucket': !Ref NexusAIDataLakeBucket
+      MaxCapacity: 2.0
+      GlueVersion: '4.0'
+
+  # =========================================================================
+  # 7. LOG GROUPS
+  # =========================================================================
+  
+  IngestionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/nexus-ai-ingestion-${Environment}
+      RetentionInDays: 14
+
+  StreamProcessorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/nexus-ai-stream-processor-${Environment}
+      RetentionInDays: 14
+
+  ResponseSenderLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/nexus-ai-response-sender-${Environment}
+      RetentionInDays: 14
+
+  # =========================================================================
+  # 8. CLOUDWATCH ALARMS
+  # =========================================================================
+  
+  IngestionLambdaErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub nexus-ai-ingestion-errors-${Environment}
+      AlarmDescription: Triggered when Ingestion Lambda fails multiple times.
+      MetricName: Errors
+      Namespace: AWS/Lambda
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref NexusAIIngestionFunction
+      AlarmActions:
+        - !Ref NexusAIAlertsTopic
+
+  StreamProcessorLambdaErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub nexus-ai-stream-processor-errors-${Environment}
+      AlarmDescription: Alarm when Stream Processor Lambda raises exceptions.
+      MetricName: Errors
+      Namespace: AWS/Lambda
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 2
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref NexusAIStreamProcessorFunction
+      AlarmActions:
+        - !Ref NexusAIAlertsTopic
+
+  KinesisIteratorAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub nexus-ai-kinesis-iterator-age-${Environment}
+      AlarmDescription: Alarm if consumer Lambda falls behind on processing Kinesis events (IteratorAge too high).
+      MetricName: GetRecords.IteratorAgeMilliseconds
+      Namespace: AWS/Kinesis
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 600000 # 10 minutes
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: StreamName
+          Value: !Ref NexusAIKinesisStream
+      AlarmActions:
+        - !Ref NexusAIAlertsTopic
+
+  GlueJobFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub nexus-ai-glue-job-failure-${Environment}
+      AlarmDescription: Trigger alarm if Glue jobs fail executing.
+      MetricName: FailedRuns
+      Namespace: Glue
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      AlarmActions:
+        - !Ref NexusAIAlertsTopic
+
+Outputs:
+  IngestionEndpoint:
+    Description: API Gateway endpoint URL for Ingestion function
+    Value: !Sub https://${NexusAIApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}/ingest
+  
+  KinesisStreamArn:
+    Description: Kinesis Data Stream ARN
+    Value: !GetAtt NexusAIKinesisStream.Arn
+  
+  DataLakeBucket:
+    Description: S3 Data Lake Bucket
+    Value: !Ref NexusAIDataLakeBucket
+  
+  DynamoTableArn:
+    Description: DynamoDB Table ARN
+    Value: !GetAtt NexusAIConversationsTable.Arn
+  
+  SNSAlertTopicArn:
+    Description: SNS Alert Topic ARN
+    Value: !Ref NexusAIAlertsTopic

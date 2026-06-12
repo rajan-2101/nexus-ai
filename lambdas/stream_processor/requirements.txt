@@ -1,0 +1,3 @@
+# lambdas/stream_processor/requirements.txt
+# boto3 is built-in to the AWS Lambda environment, but listed for local test mocks
+boto3>=1.34.0

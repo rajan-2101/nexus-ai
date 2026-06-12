@@ -1,0 +1,16 @@
+# More info at https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/serverless-sam-cli-config.html
+version = 0.1
+
+[default.deploy.parameters]
+stack_name = "nexus-ai"
+resolve_s3 = true
+s3_prefix = "nexus-ai"
+region = "us-east-1"
+confirm_changeset = false
+capabilities = "CAPABILITY_IAM"
+parameter_overrides = "Environment=\"dev\" AlertEmail=\"rajanverma192021@gmail.com\""
+image_repositories = []
+
+[default.build.parameters]
+cached = true
+parallel = true
